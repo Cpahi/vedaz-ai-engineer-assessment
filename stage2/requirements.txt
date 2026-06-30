@@ -1,0 +1,4 @@
+# checker.py runs on the standard library alone.
+# generator.py, quality_tester.py, and the checker's --llm pass need these:
+openai>=1.0
+python-dotenv>=1.0

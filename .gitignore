@@ -1,0 +1,14 @@
+# secrets
+.env
+*.env
+!.env.example
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# keep: stage2/outputs/ (the generated chats, report, and split are part of the
+# submission) and stage2/data/ (the dataset).
