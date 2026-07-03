@@ -1,6 +1,14 @@
 # Vedaz AI Engineer assessment — Hardik Tiwari
 
-Submission for the AI Engineer (AI Astrologers) assessment. It covers both stages.
+Submission for the AI Engineer (AI Astrologers) assessment. It covers both stages plus the final round.
+
+## Final round (in `final/`)
+
+- `vedaz_finetune_qwen.ipynb` — fine-tunes **Qwen2.5-1.5B-Instruct** (LoRA, 4-bit, free Colab T4) on the provided chats, shows a before/after, then **merges the adapter** and exports/pushes the model for serving.
+- `vllm_hosting.md` — the write-up: hosting the fine-tuned model on a GPU VPS with **vLLM** as an OpenAI-compatible API (driver, install, serve, systemd, nginx/TLS, scaling).
+- `data/vedaz_chats.jsonl` — the provided 55 chats, curated with my Stage 2 checker: 5 exact duplicates removed → **50 unique clean chats** (details in the notebook).
+
+The three rounds connect end to end: the Stage 2 checker curated the final round's training data, and the merged model from the notebook is exactly what the vLLM guide serves.
 
 ## Repo structure
 

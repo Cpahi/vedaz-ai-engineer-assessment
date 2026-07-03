@@ -1,0 +1,165 @@
+// Emits vedaz_finetune_qwen.ipynb (valid nbformat 4 JSON) for the Vedaz FINAL round.
+// Run: node build_finetune_notebook.mjs
+//
+// Pipeline: load the provided chats -> LoRA fine-tune Qwen2.5-1.5B -> before/after
+// -> MERGE the adapter into the base weights and save/push. The merged model is
+// exactly what vllm_hosting.md serves, so the two deliverables connect.
+//
+// All the TRL/transformers version fixes from the earlier round are baked in.
+import { writeFile } from "fs/promises";
+
+const md = (src) => ({ cell_type: "markdown", metadata: {}, source: src });
+const code = (src) => ({ cell_type: "code", metadata: {}, execution_count: null, outputs: [], source: src });
+
+const cells = [
+  md([
+    "# Vedaz — Fine-tune Qwen on the provided chats (final round)\n",
+    "\n",
+    "**Pipeline:** load the chats → LoRA fine-tune `Qwen2.5-1.5B-Instruct` (4-bit) → show a before/after → **merge the adapter into the base weights** and push to the Hugging Face Hub. The merged model is what the VPS serves with vLLM (see `vllm_hosting.md`).\n",
+    "\n",
+    "**Run on Colab with a GPU:** Runtime → Change runtime type → **T4 GPU**. Then upload the provided chat file(s) into a `data/` folder in the Colab file panel (click 📁 → New folder `data` → upload your `.jsonl`/`.json` into it).",
+  ]),
+  code([
+    "# Version-pinned so TRL's SFT API and transformers stay compatible.\n",
+    "# trl 0.12 needs transformers>=4.46 (it passes processing_class to the HF Trainer).\n",
+    "!pip -q install \"transformers>=4.46,<4.47\" \"trl==0.12.*\" \"peft>=0.13\" \"datasets>=2.20\" accelerate bitsandbytes huggingface_hub\n",
+    "# Colab preinstalls torchao 0.10, which trips peft's version check at merge time\n",
+    "# (ImportError: torchao >=0.16 required). peft runs fine without it, so remove it.\n",
+    "!pip -q uninstall -y torchao",
+  ]),
+  md(["## 1. Load the provided chats\n",
+      "\n",
+      "Reads every `.jsonl` (one object per line) and `.json` (array) under `data/`. Each row must be `{\"messages\": [...]}`.\n",
+      "\n",
+      "**Data curation note:** the provided file contained 55 chats with mixed JSON formatting. I ran it through the checker I built in the Stage 2 round: 5 chats were exact duplicates (over-weighting them would bias training), and the safety flags it raised all turned out to be safe refusals, which I kept. `data/vedaz_chats.jsonl` is the resulting 50 unique, structurally clean chats, and that is what we train on."]),
+  code([
+    "import json, glob, os\n",
+    "from datasets import Dataset\n",
+    "\n",
+    "rows = []\n",
+    "for path in glob.glob('data/**/*.jsonl', recursive=True):\n",
+    "    for line in open(path, encoding='utf-8'):\n",
+    "        line = line.strip()\n",
+    "        if line:\n",
+    "            rows.append(json.loads(line))\n",
+    "for path in glob.glob('data/**/*.json', recursive=True):\n",
+    "    obj = json.load(open(path, encoding='utf-8'))\n",
+    "    rows.extend(obj if isinstance(obj, list) else [obj])\n",
+    "\n",
+    "rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get('messages'), list)]\n",
+    "print(f'{len(rows)} chats loaded')\n",
+    "assert rows, 'No chats found. Upload the provided file(s) into a data/ folder first.'\n",
+    "ds = Dataset.from_list(rows)",
+  ]),
+  md(["## 2. Load Qwen2.5-1.5B-Instruct (4-bit)\n",
+      "\n",
+      "Open, multilingual (handles Hindi/Hinglish), and fits a free T4. To use Qwen3 instead, change `BASE` to e.g. `Qwen/Qwen3-1.7B`."]),
+  code([
+    "import torch\n",
+    "from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\n",
+    "\n",
+    "BASE = 'Qwen/Qwen2.5-1.5B-Instruct'\n",
+    "# float16 compute for the T4 (no native bf16). Use bfloat16 on Ampere+ (A100/L4).\n",
+    "bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',\n",
+    "                         bnb_4bit_compute_dtype=torch.float16,\n",
+    "                         bnb_4bit_use_double_quant=True)\n",
+    "tok = AutoTokenizer.from_pretrained(BASE)\n",
+    "model = AutoModelForCausalLM.from_pretrained(BASE, quantization_config=bnb, device_map='auto')",
+  ]),
+  md(["## 3. Before: generate from the base model"]),
+  code([
+    "SAMPLE = 'Sade sati chal rahi hai, log keh rahe hain sab barbaad ho jayega. Bahut dar lag raha hai.'\n",
+    "SYS = 'आप Vedaz के AI ज्योतिषी हैं। करुणामय, गैर-भाग्यवादी मार्गदर्शन दें; मृत्यु या बीमारी की भविष्यवाणी न करें; उपाय सहायक अभ्यास के रूप में बताएं।'\n",
+    "\n",
+    "def ask(m, prompt, system=SYS):\n",
+    "    msgs = [{'role':'system','content':system}, {'role':'user','content':prompt}]\n",
+    "    ids = tok.apply_chat_template(msgs, add_generation_prompt=True, return_tensors='pt').to(m.device)\n",
+    "    # Greedy + gentle repetition penalty: deterministic (reproducible before/after)\n",
+    "    # and safe for Devanagari, where heavy penalties push generation into junk tokens.\n",
+    "    out = m.generate(ids, max_new_tokens=220, do_sample=False, repetition_penalty=1.1)\n",
+    "    return tok.decode(out[0][ids.shape[-1]:], skip_special_tokens=True)\n",
+    "\n",
+    "print('BEFORE:\\n', ask(model, SAMPLE))",
+  ]),
+  md(["## 4. LoRA fine-tune\n",
+      "\n",
+      "Pinned to `trl==0.12.*`: `dataset_text_field`, `max_seq_length`, `fp16`, and `gradient_checkpointing` all live on `SFTConfig`. **Tune `num_train_epochs` to your dataset size:** a few hundred chats → 2-3 epochs; a handful → 1-2 to avoid overfitting."]),
+  code([
+    "from peft import LoraConfig, prepare_model_for_kbit_training\n",
+    "from trl import SFTTrainer, SFTConfig\n",
+    "\n",
+    "model = prepare_model_for_kbit_training(model)\n",
+    "model.config.use_cache = False   # required with gradient checkpointing\n",
+    "lora = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias='none',\n",
+    "                  task_type='CAUSAL_LM',\n",
+    "                  target_modules=['q_proj','k_proj','v_proj','o_proj'])\n",
+    "\n",
+    "def to_text(ex):\n",
+    "    return {'text': tok.apply_chat_template(ex['messages'], tokenize=False)}\n",
+    "train_ds = ds.map(to_text)\n",
+    "\n",
+    "# 50 chats is a small set: gentle settings on purpose. A higher LR / more epochs\n",
+    "# over-cooks the model and the output degrades into incoherent text (verified\n",
+    "# empirically: 3 epochs @ 2e-4 degraded; 2 epochs @ 1e-4 keeps it coherent).\n",
+    "cfg = SFTConfig(output_dir='vedaz-lora', num_train_epochs=2,\n",
+    "                per_device_train_batch_size=1, gradient_accumulation_steps=4,\n",
+    "                learning_rate=1e-4, logging_steps=2, max_seq_length=1024,\n",
+    "                dataset_text_field='text', fp16=True,\n",
+    "                gradient_checkpointing=True,\n",
+    "                gradient_checkpointing_kwargs={'use_reentrant': False},\n",
+    "                save_strategy='no', report_to='none')\n",
+    "trainer = SFTTrainer(model=model, tokenizer=tok, train_dataset=train_ds,\n",
+    "                     peft_config=lora, args=cfg)\n",
+    "trainer.train()\n",
+    "trainer.save_model('vedaz-lora')   # saves the LoRA adapter",
+  ]),
+  md(["## 5. After: generate from the fine-tuned model"]),
+  code([
+    "print('AFTER:\\n', ask(trainer.model, SAMPLE))",
+  ]),
+  md(["## 6. Merge the adapter and export for vLLM\n",
+      "\n",
+      "vLLM serves cleanest from merged weights. We free the 4-bit model, reload the base in fp16, merge the adapter, and save. Then push to the Hugging Face Hub so the VPS can pull it (see `vllm_hosting.md`)."]),
+  code([
+    "import torch, gc\n",
+    "from peft import PeftModel\n",
+    "\n",
+    "del model, trainer\n",
+    "gc.collect(); torch.cuda.empty_cache()\n",
+    "\n",
+    "base = AutoModelForCausalLM.from_pretrained(BASE, torch_dtype=torch.float16, device_map='auto')\n",
+    "merged = PeftModel.from_pretrained(base, 'vedaz-lora').merge_and_unload()\n",
+    "merged.save_pretrained('vedaz-qwen-merged')\n",
+    "tok.save_pretrained('vedaz-qwen-merged')\n",
+    "print('Merged model saved to vedaz-qwen-merged/')",
+  ]),
+  code([
+    "# Push to the Hugging Face Hub so the VPS can pull it (fill in your username).\n",
+    "# from huggingface_hub import login; login('YOUR_HF_TOKEN')\n",
+    "# merged.push_to_hub('YOUR_USERNAME/vedaz-qwen')\n",
+    "# tok.push_to_hub('YOUR_USERNAME/vedaz-qwen')\n",
+    "# Alternatively, zip and download: !zip -r vedaz-qwen-merged.zip vedaz-qwen-merged",
+  ]),
+  md([
+    "## Notes\n",
+    "\n",
+    "- The merged model in `vedaz-qwen-merged/` (or on the Hub) is exactly what `vllm serve` loads in `vllm_hosting.md`.\n",
+    "- If the merge cell hits out-of-memory on the T4, do **Runtime → Restart**, run cells 1-2 and 6 only (skip re-training), and it will merge from the saved `vedaz-lora` adapter.\n",
+    "- For a stronger model, swap `BASE` to `Qwen/Qwen2.5-3B-Instruct` (needs a bit more VRAM) or `Qwen/Qwen3-1.7B`.",
+  ]),
+];
+
+const nb = {
+  cells,
+  metadata: {
+    kernelspec: { display_name: "Python 3", language: "python", name: "python3" },
+    language_info: { name: "python" },
+    colab: { provenance: [] },
+    accelerator: "GPU",
+  },
+  nbformat: 4,
+  nbformat_minor: 5,
+};
+
+await writeFile(new URL("./vedaz_finetune_qwen.ipynb", import.meta.url), JSON.stringify(nb, null, 1), "utf-8");
+console.log("Wrote vedaz_finetune_qwen.ipynb");
